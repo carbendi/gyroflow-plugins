@@ -151,6 +151,17 @@ impl InstanceData {
         }
     }
 
+    /// The timeline's size on the Edit and Color pages, where the output is the timeline. Resolve renders the clip's
+    /// thumbnails through the effect too, in buffers of the clip's shape (504x284 for a 16:9 clip in a vertical timeline),
+    /// and taking the output's shape from those would set the stabilization to that shape and back for every thumbnail,
+    /// each time with the zoom worked out for the other one
+    fn timeline_size(&self) -> Option<(usize, usize)> {
+        if !self.plugin.fixed_output_size { return None; }
+        let rod = self.source_clip.get_region_of_definition(0.0).ok()?;
+        let size = ((rod.x2 - rod.x1).round() as usize, (rod.y2 - rod.y1).round() as usize);
+        (size.0 >= 16 && size.1 >= 16).then_some(size)
+    }
+
     fn stab_manager(&mut self, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>, output_rect: RectI, loading_pending_video_file: bool) -> Result<Arc<StabilizationManager>> {
         /*let source_rect = self.source_clip.get_region_of_definition(0.0)?;
         let mut source_rect = RectI {
@@ -163,7 +174,11 @@ impl InstanceData {
             source_rect = self.source_clip.get_image(0.0)?.get_bounds()?;
         }
         let in_size = ((source_rect.x2 - source_rect.x1) as usize, (source_rect.y2 - source_rect.y1) as usize);*/
-        let out_size = ((output_rect.x2 - output_rect.x1) as usize, (output_rect.y2 - output_rect.y1) as usize);
+        let mut out_size = ((output_rect.x2 - output_rect.x1) as usize, (output_rect.y2 - output_rect.y1) as usize);
+        if let Some(timeline) = self.timeline_size() {
+            // The output has the timeline's shape, whatever the buffer of this render (see `timeline_size`)
+            out_size = timeline;
+        }
 
         self.plugin.stab_manager(&mut self.params, manager_cache, out_size, loading_pending_video_file).map_err(|e| {
             log::error!("plugin.stab_manager error: {e:?}");
@@ -324,22 +339,33 @@ impl Execute for GyroflowPlugin {
                 // (Vegas draws over the whole output buffer, see below)
                 let is_vegas = _plugin_context.get_host().get_name().as_deref().ok() == Some("com.vegascreativesoftware.vegas");
                 let input_rotation = instance_data.params.get_f64_at_time(Params::InputRotation, TimeType::Frame(time)).unwrap_or_default();
-                let keep_clip_frame = !is_vegas && instance_data.plugin.keep_clip_frame(&instance_data.params, video_size, input_rotation, (out_size.0, out_size.1));
+                // The frame the output has the shape of: the timeline on the Edit and Color pages, the buffer elsewhere
+                let timeline_size = instance_data.timeline_size();
+                let frame_size = timeline_size.unwrap_or((out_size.0, out_size.1));
+                let aspect = |s: (usize, usize)| s.0 as f64 / s.1.max(1) as f64;
+                // A render in a buffer of another shape than the timeline's is a thumbnail of the clip
+                let is_thumbnail = timeline_size.is_some_and(|t| (aspect((out_size.0, out_size.1)) / aspect(t) - 1.0).abs() > 0.02);
+                let keep_clip_frame = !is_vegas && !is_thumbnail && instance_data.plugin.keep_clip_frame(&instance_data.params, video_size, input_rotation, frame_size);
                 // How Resolve fitted the clip into the timeline it hands on the Edit and Color pages. Its own size is in
                 // full resolution pixels, and the buffer is scaled down at a lower render resolution
                 let src_scale = source_image.get_render_scale().map(|x| (x.x as f64, x.y as f64)).unwrap_or((1.0, 1.0));
                 let full_src_size = ((src_size.0 as f64 / src_scale.0.max(0.01)).round() as usize, (src_size.1 as f64 / src_scale.1.max(0.01)).round() as usize);
                 let (scaling, native_size) = instance_data.scaling(full_src_size);
                 let native_size = native_size.map(|x| ((x.0 as f64 * src_scale.0).round() as usize, (x.1 as f64 * src_scale.1).round() as usize));
-                let geometry = GyroflowPluginBase::render_geometry_scaled(video_size, input_rotation, (src_size.0, src_size.1), (out_size.0, out_size.1), instance_data.is_fusion_page, keep_clip_frame, true, scaling, native_size);
+                let mut geometry = GyroflowPluginBase::render_geometry_scaled(video_size, input_rotation, (src_size.0, src_size.1), (out_size.0, out_size.1), instance_data.is_fusion_page || is_thumbnail, keep_clip_frame, true, scaling, native_size);
+                if is_thumbnail {
+                    // The thumbnail is the clip: the stabilized image, of the timeline's shape, goes in it with bars
+                    let r = GyroflowPluginBase::clip_rect_in((out_size.0, out_size.1), frame_size, HostScaling::Fit, frame_size);
+                    geometry.out_rect = Some((r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize));
+                }
                 // The output size has the aspect of what it's drawn into
                 let output_size = if is_vegas {
                     (instance_data.params.get_f64(Params::OutputWidth).unwrap_or_default() as usize, instance_data.params.get_f64(Params::OutputHeight).unwrap_or_default() as usize)
                 } else if keep_clip_frame && geometry.out_rect.is_none() {
                     // The clip covers the whole timeline, cropped to fill it
-                    (out_size.0, out_size.1)
+                    frame_size
                 } else {
-                    instance_data.plugin.output_size_for(&instance_data.params, video_size, geometry.input_rotation, (out_size.0, out_size.1))
+                    instance_data.plugin.output_size_for(&instance_data.params, video_size, geometry.input_rotation, frame_size)
                 };
                 GyroflowPluginBaseInstance::ensure_output_aspect(&stab, output_size);
                 let src_rect = geometry.src_rect;
