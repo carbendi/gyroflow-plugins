@@ -123,3 +123,111 @@ impl CurrentFileInfo {
         }
     }
 }
+
+/// How Resolve fits this clip into the timeline on the Edit and Color pages, from Resolve's scripting
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolveScaling {
+    pub scaling: gyroflow_plugin_base::HostScaling,
+    /// The clip's resolution in Resolve, which "Center crop with no resizing" shows it at
+    pub native_size: Option<(usize, usize)>,
+}
+impl ResolveScaling {
+    /// Looks up the timeline's "Mismatched resolution" setting and the "Scaling" of the timeline's clips of `file_path`
+    /// (the first one, they're the same clip), waiting for it up to `wait`: frames rendered before it's known would be
+    /// cached by Resolve as they were. A slower answer still lands in `result` later. Leaves `result` alone when scripting
+    /// isn't available, which it is only in Resolve Studio with "External scripting using" set to "Local".
+    ///
+    /// The answers are shared for a few seconds, for the many pieces of a clip cut on the timeline
+    pub fn query(file_path: String, result: Arc<Mutex<Option<Self>>>, pending: Arc<AtomicBool>, wait: std::time::Duration) {
+        use std::time::{ Duration, Instant };
+        static RECENT: Mutex<Vec<(String, Instant, ResolveScaling)>> = Mutex::new(Vec::new());
+        {
+            let mut recent = RECENT.lock();
+            recent.retain(|x| x.1.elapsed() < Duration::from_secs(5));
+            if let Some(x) = recent.iter().find(|x| x.0 == file_path) {
+                *result.lock() = Some(x.2);
+                return;
+            }
+        }
+        if !CurrentFileInfo::is_available() || pending.swap(true, SeqCst) { return; }
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new(CurrentFileInfo::get_fuscript().unwrap());
+            #[cfg(target_os = "windows")]
+            { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); } // CREATE_NO_WINDOW
+
+            let script = "local tl = Resolve():GetProjectManager():GetCurrentProject():GetCurrentTimeline()
+                          print('SETTING\t' .. tostring(tl:GetSetting('timelineInputResMismatchBehavior')))
+                          for i = 1, tl:GetTrackCount('video') do
+                              for _, it in pairs(tl:GetItemListInTrack('video', i) or {}) do
+                                  local mpi = it:GetMediaPoolItem()
+                                  if mpi then
+                                      local path = mpi:GetClipProperty('File Path')
+                                      if type(path) == 'table' then path = path['File Path'] end
+                                      local res = mpi:GetClipProperty('Resolution')
+                                      if type(res) == 'table' then res = res['Resolution'] end
+                                      print('ITEM\t' .. tostring(it:GetProperty('Scaling')) .. '\t' .. tostring(res) .. '\t' .. tostring(path))
+                                  end
+                              end
+                          end";
+            match cmd.args(["-q", "-l", "lua", "-x", script]).output() {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+                    match Self::parse(&stdout, &file_path) {
+                        Some(x) => {
+                            log::info!("Resolve scaling for {file_path}: {x:?}");
+                            *result.lock() = Some(x);
+                            RECENT.lock().push((file_path.clone(), Instant::now(), x));
+                        }
+                        None => {
+                            log::warn!("Unable to read Resolve's scaling for {file_path}. stdout: {stdout}, stderr: {}", String::from_utf8_lossy(&out.stderr));
+                        }
+                    }
+                }
+                Err(e) => log::warn!("Unable to run fuscript: {e:?}"),
+            }
+            pending.store(false, SeqCst);
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(wait);
+    }
+
+    /// The scaling of the clip of `file_path` from the `query` script's output: its own "Scaling", or the timeline's
+    /// setting when it's "Project Settings" (or the clip isn't found)
+    pub fn parse(stdout: &str, file_path: &str) -> Option<Self> {
+        let norm = |p: &str| replace_frame_count(p.trim()).replace('\\', "/").to_lowercase();
+        let wanted = norm(file_path);
+        let mut timeline = None;
+        let mut item = None;
+        for line in stdout.lines() {
+            let parts = line.trim_end_matches(['\r', '\n']).split('\t').collect::<Vec<_>>();
+            match parts.as_slice() {
+                ["SETTING", value] => timeline = gyroflow_plugin_base::HostScaling::from_resolve_setting(value),
+                ["ITEM", scaling, res, path] if item.is_none() && !wanted.is_empty() && norm(path) == wanted => {
+                    let scaling = scaling.trim().parse::<f64>().map(|x| x as i64).unwrap_or_default();
+                    let res = res.split('x').filter_map(|x| x.trim().parse::<usize>().ok()).collect::<Vec<_>>();
+                    let native_size = (res.len() == 2 && res[0] > 0 && res[1] > 0).then(|| (res[0], res[1]));
+                    item = Some((gyroflow_plugin_base::HostScaling::from_resolve_item_scaling(scaling), native_size));
+                }
+                _ => { }
+            }
+        }
+        let (own, native_size) = item.unwrap_or((None, None));
+        Some(Self { scaling: own.or(timeline)?, native_size })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gyroflow_plugin_base::HostScaling;
+    #[test]
+    fn parses_resolve_scaling() {
+        let out = "SETTING\tscaleToCrop\nITEM\t0\t6048x3402\tI:\\clips\\A.R3D\nITEM\t4\t3840x2160\tI:\\clips\\B.MP4\n";
+        assert_eq!(ResolveScaling::parse(out, "I:\\clips\\A.R3D"), Some(ResolveScaling { scaling: HostScaling::Fill, native_size: Some((6048, 3402)) }));
+        assert_eq!(ResolveScaling::parse(out, "i:/clips/b.mp4"), Some(ResolveScaling { scaling: HostScaling::Stretch, native_size: Some((3840, 2160)) }));
+        assert_eq!(ResolveScaling::parse(out, "I:\\clips\\C.MOV"), Some(ResolveScaling { scaling: HostScaling::Fill, native_size: None }));
+        assert_eq!(ResolveScaling::parse("SETTING\tscaleToFit\n", "x"), Some(ResolveScaling { scaling: HostScaling::Fit, native_size: None }));
+        assert_eq!(ResolveScaling::parse("", "x"), None);
+    }
+}

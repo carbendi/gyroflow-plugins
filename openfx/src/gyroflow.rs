@@ -113,11 +113,44 @@ struct InstanceData {
     is_fusion_page: bool,
     file_path: Option<String>,
 
+    /// How Resolve fits the clip into the timeline on the Edit and Color pages: "Auto" (0) asks Resolve, see `scaling()`
+    timeline_scaling: ParamHandle<Int>,
+    /// The clip's file, to find it on the timeline
+    src_file_path: Option<String>,
+    resolve_scaling: Arc<Mutex<Option<ResolveScaling>>>,
+    resolve_scaling_pending: Arc<AtomicBool>,
+    /// The timeline size Resolve's scaling was last asked for at: it's asked again when the timeline changes
+    resolve_scaling_asked_for: (usize, usize),
+
     current_file_info_pending: Arc<AtomicBool>,
     current_file_info: Arc<Mutex<Option<CurrentFileInfo>>>,
 }
 
 impl InstanceData {
+    /// How the host put the clip into the input buffer of `source_size` (at full resolution): only the Edit and Color pages
+    /// hand the timeline, with the clip fitted into it by the "Mismatched resolution" setting or the clip's own "Scaling"
+    fn scaling(&mut self, source_size: (usize, usize)) -> (HostScaling, Option<(usize, usize)>) {
+        if !self.plugin.fixed_output_size {
+            return (HostScaling::Fit, None);
+        }
+        let manual = self.timeline_scaling.get_value().unwrap_or_default();
+        if manual == 0 && source_size != self.resolve_scaling_asked_for && source_size.0 >= 320 && source_size.1 >= 320 {
+            if let Some(path) = self.src_file_path.clone() {
+                self.resolve_scaling_asked_for = source_size;
+                ResolveScaling::query(path, self.resolve_scaling.clone(), self.resolve_scaling_pending.clone(), std::time::Duration::from_secs(3));
+            }
+        }
+        let detected = *self.resolve_scaling.lock();
+        let native_size = detected.and_then(|x| x.native_size);
+        match manual {
+            1 => (HostScaling::Fit,        native_size),
+            2 => (HostScaling::Fill,       native_size),
+            3 => (HostScaling::CenterCrop, native_size),
+            4 => (HostScaling::Stretch,    native_size),
+            _ => (detected.map(|x| x.scaling).unwrap_or_default(), native_size),
+        }
+    }
+
     fn stab_manager(&mut self, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>, output_rect: RectI, loading_pending_video_file: bool) -> Result<Arc<StabilizationManager>> {
         /*let source_rect = self.source_clip.get_region_of_definition(0.0)?;
         let mut source_rect = RectI {
@@ -168,6 +201,7 @@ impl Execute for GyroflowPlugin {
                 let instance_data: &mut InstanceData = effect.get_instance_data()?;
 
                 if let Some(path) = instance_data.file_path.take() {
+                    instance_data.src_file_path = Some(path.clone());
                     let project_path = instance_data.params.get_string(Params::ProjectPath).unwrap_or_default();
                     let new_project_path = gyroflow_plugin_base::GyroflowPluginBase::get_project_path(&path).unwrap_or(path);
                     if project_path.is_empty() || project_path != new_project_path {
@@ -194,6 +228,8 @@ impl Execute for GyroflowPlugin {
                     let _ = instance_data.params.output_swap.set_enabled(false);
                     let _ = instance_data.params.output_size_fit.set_enabled(false);
                 }
+                // Only the Edit and Color pages fit the clip into the timeline
+                let _ = instance_data.timeline_scaling.set_enabled(instance_data.plugin.fixed_output_size);
                 /*if !instance_data.is_fusion_page {
                     let _ = instance_data.params.fusion_start_frame.set_enabled(false);
                 }*/
@@ -289,10 +325,19 @@ impl Execute for GyroflowPlugin {
                 let is_vegas = _plugin_context.get_host().get_name().as_deref().ok() == Some("com.vegascreativesoftware.vegas");
                 let input_rotation = instance_data.params.get_f64_at_time(Params::InputRotation, TimeType::Frame(time)).unwrap_or_default();
                 let keep_clip_frame = !is_vegas && instance_data.plugin.keep_clip_frame(&instance_data.params, video_size, input_rotation, (out_size.0, out_size.1));
-                let geometry = GyroflowPluginBase::render_geometry(video_size, input_rotation, (src_size.0, src_size.1), (out_size.0, out_size.1), instance_data.is_fusion_page, keep_clip_frame, true);
+                // How Resolve fitted the clip into the timeline it hands on the Edit and Color pages. Its own size is in
+                // full resolution pixels, and the buffer is scaled down at a lower render resolution
+                let src_scale = source_image.get_render_scale().map(|x| (x.x as f64, x.y as f64)).unwrap_or((1.0, 1.0));
+                let full_src_size = ((src_size.0 as f64 / src_scale.0.max(0.01)).round() as usize, (src_size.1 as f64 / src_scale.1.max(0.01)).round() as usize);
+                let (scaling, native_size) = instance_data.scaling(full_src_size);
+                let native_size = native_size.map(|x| ((x.0 as f64 * src_scale.0).round() as usize, (x.1 as f64 * src_scale.1).round() as usize));
+                let geometry = GyroflowPluginBase::render_geometry_scaled(video_size, input_rotation, (src_size.0, src_size.1), (out_size.0, out_size.1), instance_data.is_fusion_page, keep_clip_frame, true, scaling, native_size);
                 // The output size has the aspect of what it's drawn into
                 let output_size = if is_vegas {
                     (instance_data.params.get_f64(Params::OutputWidth).unwrap_or_default() as usize, instance_data.params.get_f64(Params::OutputHeight).unwrap_or_default() as usize)
+                } else if keep_clip_frame && geometry.out_rect.is_none() {
+                    // The clip covers the whole timeline, cropped to fill it
+                    (out_size.0, out_size.1)
                 } else {
                     instance_data.plugin.output_size_for(&instance_data.params, video_size, geometry.input_rotation, (out_size.0, out_size.1))
                 };
@@ -446,6 +491,11 @@ impl Execute for GyroflowPlugin {
                     supports_output_size: true,
                     is_fusion_page: false,
                     file_path: None,
+                    timeline_scaling:         param_set.parameter("TimelineScaling")?,
+                    src_file_path:            None,
+                    resolve_scaling:          Arc::new(Mutex::new(None)),
+                    resolve_scaling_pending:  Arc::new(AtomicBool::new(false)),
+                    resolve_scaling_asked_for: (0, 0),
                     params: ParamHandler {
                         instance_id:              param_set.parameter("InstanceId")?,
                         project_data:             param_set.parameter("ProjectData")?,
@@ -541,6 +591,11 @@ impl Execute for GyroflowPlugin {
                 if in_args.get_name()? == "LoadCurrent" {
                     CurrentFileInfo::query(instance_data.current_file_info.clone(), instance_data.current_file_info_pending.clone());
                 }
+                if in_args.get_name()? == "TimelineScaling" {
+                    // Ask Resolve again when set back to "Auto": its setting may have changed meanwhile
+                    instance_data.resolve_scaling_asked_for = (0, 0);
+                    return OK;
+                }
                 if in_args.get_name()? == "Source" || in_args.get_name()? == "Output" || in_args.get_name()? == "ResolveUseAlphaForTrackCompositing" {
                     log::info!("InstanceChanged {:?} {:?}", in_args.get_name()?, in_args.get_change_reason()?);
                     return OK;
@@ -568,6 +623,13 @@ impl Execute for GyroflowPlugin {
                 let instance_data = effect.get_instance_data::<InstanceData>()?;
                 let rod = instance_data.source_clip.get_region_of_definition(time)?;
                 let mut out_rod = rod;
+                if instance_data.plugin.fixed_output_size {
+                    // The Edit and Color pages draw the effect into the timeline frame, and a region of a size of its own (the
+                    // Output size, which stays the project's export size when the timeline changes) gets scaled into it,
+                    // out of its aspect when the timeline's differs. The output is the timeline, as the input is
+                    out_args.set_effect_region_of_definition(out_rod)?;
+                    return OK;
+                }
                 if instance_data.plugin.original_output_size != (0, 0) && !instance_data.params.get_bool_at_time(Params::DontDrawOutside, TimeType::Frame(time)).unwrap() { // TODO: unwrap
                     out_rod.x2 = instance_data.plugin.original_output_size.0 as f64;
                     out_rod.y2 = instance_data.plugin.original_output_size.1 as f64;
@@ -677,6 +739,13 @@ impl Execute for GyroflowPlugin {
                 for param in GyroflowPluginBase::get_param_definitions() {
                     define_param(&mut param_set, param, None)?;
                 }
+                define_param(&mut param_set, ParameterType::Select {
+                    id: "TimelineScaling",
+                    label: "Timeline scaling",
+                    hint: "How Resolve fits this clip into a timeline of another aspect ratio, on the Edit and Color pages. Auto reads it from Resolve (the clip's Scaling in the Inspector, or the timeline's \"Mismatched resolution\" setting), which needs Resolve Studio with \"External scripting using\" set to \"Local\". Pick the setting here if it isn't detected. Set it back to Auto after changing the setting in Resolve.",
+                    options: vec!["Auto", "Scale entire image to fit", "Scale full frame with crop", "Center crop with no resizing", "Stretch frame to all corners"],
+                    default: "Auto"
+                }, None)?;
 
                 param_set
                     .param_define_page("Main")?
@@ -684,7 +753,7 @@ impl Execute for GyroflowPlugin {
                         "ProjectGroup",
                         "AdjustGroup",
                         "KeyframesGroup",
-                        "ToggleOverview", "DontDrawOutside", "IncludeProjectData"
+                        "ToggleOverview", "DontDrawOutside", "TimelineScaling", "IncludeProjectData"
                     ])?;
 
                 OK

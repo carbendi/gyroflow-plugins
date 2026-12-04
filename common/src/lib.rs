@@ -295,6 +295,16 @@ impl GyroflowPluginBase {
     /// whole output buffer. Hosts with top-down buffers pass `framebuffer_inverted = false` and get the rotation the kernel
     /// needs for them, which is the other way around (InputRotation is a turn of the image as seen on screen)
     pub fn render_geometry(video_size: (usize, usize), input_rotation: f64, src_size: (usize, usize), out_size: (usize, usize), clip_sized_input: bool, keep_clip_frame: bool, framebuffer_inverted: bool) -> RenderGeometry {
+        Self::render_geometry_scaled(video_size, input_rotation, src_size, out_size, clip_sized_input, keep_clip_frame, framebuffer_inverted, HostScaling::Fit, None)
+    }
+
+    /// `render_geometry` for a host that fits the clip into its buffers with `scaling` (Resolve's Edit and Color pages: the
+    /// timeline's "Mismatched resolution" setting, or the clip's own "Scaling"). `native_size` is the clip's own size in the
+    /// buffer's pixels, which `HostScaling::CenterCrop` places it at (the video's size when it isn't known).
+    ///
+    /// Cropped to fill the buffer, the clip reaches outside of it, and `src_rect` has a negative position: it holds it as
+    /// an `isize` cast to `usize`, as `BufferDescription::rect` takes it (the kernel doesn't read outside of the buffer)
+    pub fn render_geometry_scaled(video_size: (usize, usize), input_rotation: f64, src_size: (usize, usize), out_size: (usize, usize), clip_sized_input: bool, keep_clip_frame: bool, framebuffer_inverted: bool, scaling: HostScaling, native_size: Option<(usize, usize)>) -> RenderGeometry {
         let mut input_rotation = input_rotation;
         if clip_sized_input && Self::is_quarter_turn(input_rotation) && video_size.0 != video_size.1 && src_size.0 > 0 && src_size.1 > 0 {
             let ratio = |s: (usize, usize)| s.0 as f64 / s.1 as f64;
@@ -304,13 +314,48 @@ impl GyroflowPluginBase {
             }
         }
         let clip_size = Self::rotated_size(video_size, input_rotation);
-        let clip_ratio = clip_size.0 as f64 / clip_size.1.max(1) as f64;
+        // A host handing the clip at its own size has nothing to fit
+        let scaling = if clip_sized_input { HostScaling::Fit } else { scaling };
+        let native = native_size.filter(|x| x.0 > 0 && x.1 > 0).map(|x| Self::rotated_size(x, input_rotation)).unwrap_or(clip_size);
+        let src = Self::clip_rect_in(src_size, clip_size, scaling, native);
+        // Drawn where the clip is, when it's all inside the output buffer. A clip cropped to fill the buffer covers all of it
+        let out_rect = if keep_clip_frame {
+            let r = Self::clip_rect_in(out_size, clip_size, scaling, native);
+            (r.0 >= 0 && r.1 >= 0 && r.0 + r.2 <= out_size.0 as i64 && r.1 + r.3 <= out_size.1 as i64)
+                .then(|| (r.0 as usize, r.1 as usize, r.2 as usize, r.3 as usize))
+        } else {
+            None
+        };
         RenderGeometry {
             input_rotation,
             kernel_rotation: if framebuffer_inverted { input_rotation } else { -input_rotation },
-            src_rect: Self::get_center_rect(src_size.0, src_size.1, clip_ratio),
-            out_rect: if keep_clip_frame { Some(Self::get_center_rect(out_size.0, out_size.1, clip_ratio)) } else { None },
+            src_rect: (src.0 as isize as usize, src.1 as isize as usize, src.2.max(1) as usize, src.3.max(1) as usize),
+            out_rect,
         }
+    }
+
+    /// Where the host puts a clip of `clip_size` (turned as the host shows it) in a buffer of `buffer_size`, as (x, y, w, h)
+    /// in the buffer's pixels: centered, and fitted in it, cropped to fill it, at `native_size` or stretched to its corners.
+    /// The position is negative when the clip reaches outside of the buffer. Bars thinner than half a percent of the buffer
+    /// are taken as rounding of the host's, and the clip fills it then
+    pub fn clip_rect_in(buffer_size: (usize, usize), clip_size: (usize, usize), scaling: HostScaling, native_size: (usize, usize)) -> (i64, i64, i64, i64) {
+        let (bw, bh) = (buffer_size.0 as f64, buffer_size.1 as f64);
+        let full = (0, 0, buffer_size.0 as i64, buffer_size.1 as i64);
+        if bw <= 0.0 || bh <= 0.0 || clip_size.0 == 0 || clip_size.1 == 0 {
+            return full;
+        }
+        let (cw, ch) = (clip_size.0 as f64, clip_size.1 as f64);
+        let (w, h) = match scaling {
+            HostScaling::Stretch    => return full,
+            HostScaling::Fit        => { let s = (bw / cw).min(bh / ch); (cw * s, ch * s) },
+            HostScaling::Fill       => { let s = (bw / cw).max(bh / ch); (cw * s, ch * s) },
+            // At its own pixel size, with the video's aspect (a .gyroflow project of a proxy is the same frame, smaller)
+            HostScaling::CenterCrop => { let nw = native_size.0.max(1) as f64; (nw, nw * ch / cw) },
+        };
+        let snap = |v: f64, b: f64| if (v - b).abs() <= b * 0.005 { b } else { v };
+        let (w, h) = (snap(w, bw), snap(h, bh));
+        let (w, h) = (w.round() as i64, h.round() as i64);
+        ((buffer_size.0 as i64 - w) / 2, (buffer_size.1 as i64 - h) / 2, w.max(1), h.max(1))
     }
 
     pub fn get_project_path(file_path: &str) -> Option<String> {
@@ -472,6 +517,43 @@ impl GyroflowPluginBase {
     }
 }
 
+/// How a host fits a clip into its frame when their aspect ratios differ. In Resolve that's the timeline's "Mismatched
+/// resolution" setting (Project Settings -> Image Scaling -> Input Scaling), or the clip's own "Scaling" in the Inspector
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostScaling {
+    /// "Scale entire image to fit", the clip's "Fit": the whole clip, with bars
+    #[default]
+    Fit,
+    /// "Scale full frame with crop", the clip's "Fill": the clip covers the frame, its edges cropped
+    Fill,
+    /// "Center crop with no resizing", the clip's "Crop": at its own pixel size
+    CenterCrop,
+    /// "Stretch frame to all corners", the clip's "Stretch"
+    Stretch,
+}
+impl HostScaling {
+    /// From Resolve's `timelineInputResMismatchBehavior` setting ("scaleToFit", "scaleToCrop", "centerCrop", "stretch")
+    pub fn from_resolve_setting(value: &str) -> Option<Self> {
+        let v = value.trim().to_ascii_lowercase();
+        if v.is_empty() { return None; }
+        if v.contains("stretch") { Some(Self::Stretch) }
+        else if v.contains("center") { Some(Self::CenterCrop) }
+        else if v.contains("crop") || v.contains("fill") { Some(Self::Fill) }
+        else if v.contains("fit") { Some(Self::Fit) }
+        else { None }
+    }
+    /// From a Resolve timeline item's "Scaling" property: `None` for "Project Settings" (0), which leaves it to the timeline
+    pub fn from_resolve_item_scaling(value: i64) -> Option<Self> {
+        match value {
+            1 => Some(Self::CenterCrop), // SCALE_CROP
+            2 => Some(Self::Fit),        // SCALE_FIT
+            3 => Some(Self::Fill),       // SCALE_FILL
+            4 => Some(Self::Stretch),    // SCALE_STRETCH
+            _ => None,                   // SCALE_USE_PROJECT
+        }
+    }
+}
+
 /// See `GyroflowPluginBase::render_geometry`
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderGeometry {
@@ -479,7 +561,8 @@ pub struct RenderGeometry {
     pub input_rotation: f64,
     /// The rotation to give the input buffer
     pub kernel_rotation: f64,
-    /// Where the clip is in the input buffer
+    /// Where the clip is in the input buffer. Its position is an `isize` cast to `usize`, negative when the clip reaches
+    /// outside of the buffer (see `GyroflowPluginBase::render_geometry_scaled`)
     pub src_rect: (usize, usize, usize, usize),
     /// Where the stabilized image goes in the output buffer, `None` for all of it
     pub out_rect: Option<(usize, usize, usize, usize)>,
@@ -1857,6 +1940,41 @@ mod tests {
 
     fn cache() -> Cache {
         Mutex::new(LruCache::new(std::num::NonZeroUsize::new(8).unwrap()))
+    }
+    #[test]
+    fn clip_rect_follows_the_host_scaling() {
+        let r = GyroflowPluginBase::clip_rect_in;
+        // A 16:9 clip in a 9:16 timeline
+        assert_eq!(r((2160, 3840), (3840, 2160), HostScaling::Fit,     (3840, 2160)), (0, 1312, 2160, 1215));
+        assert_eq!(r((2160, 3840), (3840, 2160), HostScaling::Fill,    (3840, 2160)), (-2333, 0, 6827, 3840));
+        assert_eq!(r((2160, 3840), (3840, 2160), HostScaling::Stretch, (3840, 2160)), (0, 0, 2160, 3840));
+        assert_eq!(r((2160, 3840), (3840, 2160), HostScaling::CenterCrop, (3840, 2160)), (-840, 840, 3840, 2160));
+        // A 6K clip at its own size, stabilized from the project of a smaller copy of it
+        assert_eq!(r((3840, 2160), (1920, 1080), HostScaling::CenterCrop, (6048, 3402)), (-1104, -621, 6048, 3402));
+        // 1.85:1 in 16:9 is letterboxed, not stretched
+        assert_eq!(r((3840, 2160), (1998, 1080), HostScaling::Fit, (1998, 1080)), (0, 42, 3840, 2076));
+        // A pixel of rounding is no bar
+        assert_eq!(r((3840, 2160), (3984, 2240), HostScaling::Fit, (3984, 2240)), (0, 0, 3840, 2160));
+        assert_eq!(r((3840, 2160), (3840, 2160), HostScaling::Fill, (3840, 2160)), (0, 0, 3840, 2160));
+    }
+    #[test]
+    fn geometry_of_a_cropped_clip() {
+        let g = GyroflowPluginBase::render_geometry_scaled((3840, 2160), 0.0, (2160, 3840), (2160, 3840), false, false, true, HostScaling::Fill, None);
+        assert_eq!(g.src_rect.0 as isize, -2333);
+        assert_eq!((g.src_rect.1, g.src_rect.2, g.src_rect.3), (0, 6827, 3840));
+        assert_eq!(g.out_rect, None);
+        // Drawn where the clip is: all of the timeline when it's cropped to fill it, the clip's rect when it's fitted
+        let g = GyroflowPluginBase::render_geometry_scaled((3840, 2160), 0.0, (2160, 3840), (2160, 3840), false, true, true, HostScaling::Fill, None);
+        assert_eq!(g.out_rect, None);
+        let g = GyroflowPluginBase::render_geometry_scaled((3840, 2160), 0.0, (2160, 3840), (2160, 3840), false, true, true, HostScaling::Fit, None);
+        assert_eq!(g.out_rect, Some((0, 1312, 2160, 1215)));
+        // The clip at its own size isn't scaled
+        let g = GyroflowPluginBase::render_geometry_scaled((3840, 2160), 0.0, (3840, 2160), (2160, 3840), true, false, true, HostScaling::Fill, None);
+        assert_eq!(g.src_rect, (0, 0, 3840, 2160));
+        assert_eq!(HostScaling::from_resolve_setting("scaleToCrop"), Some(HostScaling::Fill));
+        assert_eq!(HostScaling::from_resolve_setting("centerCrop"),  Some(HostScaling::CenterCrop));
+        assert_eq!(HostScaling::from_resolve_setting("scaleToFit"),  Some(HostScaling::Fit));
+        assert_eq!(HostScaling::from_resolve_setting("stretch"),     Some(HostScaling::Stretch));
     }
     #[test]
     fn project_output_size_is_the_export_size() {
