@@ -6,9 +6,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # This fork builds Windows only: the macOS build needs Gyroflow's signing secrets
         targets: [
-          { os: ubuntu-latest, type: linux },
-          { os: macos-latest,  type: macos },
           { os: windows-2022,  type: windows }
         ]
     name: Gyroflow plugins for ${{ matrix.targets.type }}
