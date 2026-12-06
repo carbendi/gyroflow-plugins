@@ -9,4 +9,7 @@ whole clip is with a source rect that starts outside of the buffer. `KernelParam
 `source_buffer_height`, and with it the wgpu, OpenCL and CPU kernels treat pixels outside of the buffer as background
 instead of reading past it.
 
+Second change: `source_window` in `StabilizationParams` and `ComputeParams` makes the zoom keep the output inside the part
+of the frame the host has pixels of (`zooming/fov_iterative.rs`).
+
 `resources/camera_presets/profiles.cbor.gz` is downloaded by `src/core/build.rs` at build time.

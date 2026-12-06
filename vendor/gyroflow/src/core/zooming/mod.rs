@@ -407,6 +407,7 @@ pub fn get_checksum(compute_params: &ComputeParams, smoothing_checksum: u64) -> 
     hasher.write_i32(compute_params.adaptive_zoom_method);
     hasher.write_u64(compute_params.adaptive_zoom_center_offset.0.to_bits());
     hasher.write_u64(compute_params.adaptive_zoom_center_offset.1.to_bits());
+    if let Some(w) = compute_params.source_window { for v in w { hasher.write_u64(v.to_bits()); } }
     hasher.write_u64(compute_params.additional_translation.0.to_bits());
     hasher.write_u64(compute_params.additional_translation.1.to_bits());
     hasher.write_u64(compute_params.additional_translation.2.to_bits());

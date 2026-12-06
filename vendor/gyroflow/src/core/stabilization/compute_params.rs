@@ -52,6 +52,9 @@ pub struct ComputeParams {
     pub fps_scale: f64,
     pub adaptive_zoom_window: f64,
     pub adaptive_zoom_center_offset: (f64, f64),
+    /// The part of the video frame the host has pixels of, as fractions of it (x0, y0, x1, y1), `None` for all of it.
+    /// The zoom keeps the output inside it: a plugin host that crops the clip to fill its frame hands only that part
+    pub source_window: Option<[f64; 4]>,
     pub adaptive_zoom_method: i32,
     pub additional_rotation: (f64, f64, f64),
     pub additional_translation: (f64, f64, f64),
@@ -224,6 +227,7 @@ impl ComputeParams {
             fps_scale: params.get_fps_scale(),
             adaptive_zoom_window: params.adaptive_zoom_window,
             adaptive_zoom_center_offset: params.adaptive_zoom_center_offset,
+            source_window: params.source_window,
             additional_rotation: params.additional_rotation,
             additional_translation: params.additional_translation,
             adaptive_zoom_method: params.adaptive_zoom_method,

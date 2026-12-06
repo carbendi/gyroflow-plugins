@@ -42,7 +42,18 @@ impl FieldOfViewAlgorithm for FovIterative<'_> {
         let l = (timestamps.len() - 1) as f64;
         let keyframes = &self.compute_params.keyframes;
 
-        let rect = self.points_around_rect(self.input_dim.0, self.input_dim.1, 31, 31);
+        let mut rect = self.points_around_rect(self.input_dim.0, self.input_dim.1, 31, 31);
+        // Only the part of the frame there are pixels of (`ComputeParams::source_window`)
+        if let Some([x0, y0, x1, y1]) = self.compute_params.source_window {
+            let (x0, y0) = (x0.clamp(0.0, 1.0) as f32, y0.clamp(0.0, 1.0) as f32);
+            let (x1, y1) = (x1.clamp(0.0, 1.0) as f32, y1.clamp(0.0, 1.0) as f32);
+            if x1 > x0 && y1 > y0 {
+                for p in rect.iter_mut() {
+                    p.0 = x0 * self.input_dim.0 + p.0 * (x1 - x0);
+                    p.1 = y0 * self.input_dim.1 + p.1 * (y1 - y0);
+                }
+            }
+        }
 
         let cp = Point2D(self.input_dim.0 / 2.0, self.input_dim.1 / 2.0);
         let mut fov_values: Vec<f64> = if keyframes.is_keyframed(&KeyframeType::ZoomingCenterX) || keyframes.is_keyframed(&KeyframeType::ZoomingCenterY) || keyframes.is_keyframed(&KeyframeType::LensCorrectionStrength) {

@@ -371,6 +371,35 @@ impl Execute for GyroflowPlugin {
                     geometry.src_rect.0 = (x + (source_rod.x1 - source_rect.x1) as isize) as usize;
                     geometry.src_rect.1 = (y + (source_rod.y1 - source_rect.y1) as isize) as usize;
                 }
+                // The zoom keeps the output inside the part of the clip the host handed: cropped to fill the timeline,
+                // the clip reaches past the buffer, and a frame moved out there would show black where Gyroflow shows
+                // footage, as Resolve doesn't hand more of it (see `GetRegionsOfInterest`)
+                if !is_thumbnail && instance_data.plugin.fixed_output_size {
+                    let window = if matches!(scaling, HostScaling::Fill | HostScaling::CenterCrop) {
+                        let (x, y, w, h) = (geometry.src_rect.0 as isize as f64, geometry.src_rect.1 as isize as f64, geometry.src_rect.2.max(1) as f64, geometry.src_rect.3.max(1) as f64);
+                        let (bw, bh) = (src_size.0 as f64, src_size.1 as f64);
+                        let x0 = ((0.0 - x) / w).clamp(0.0, 1.0);
+                        let x1 = ((bw - x) / w).clamp(0.0, 1.0);
+                        // Bottom up in the buffer, top down in the frame
+                        let y1 = 1.0 - ((0.0 - y) / h).clamp(0.0, 1.0);
+                        let y0 = 1.0 - ((bh - y) / h).clamp(0.0, 1.0);
+                        let w = if GyroflowPluginBase::is_quarter_turn(geometry.input_rotation) { [y0, x0, y1, x1] } else { [x0, y0, x1, y1] };
+                        (w[0] > 0.001 || w[1] > 0.001 || w[2] < 0.999 || w[3] < 0.999).then_some(w)
+                    } else {
+                        None
+                    };
+                    let current = stab.params.read().source_window;
+                    let differs = match (current, window) {
+                        (Some(a), Some(b)) => a.iter().zip(b.iter()).any(|(a, b)| (a - b).abs() > 0.002),
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    if differs {
+                        log::info!("Source window: {window:?}");
+                        stab.params.write().source_window = window;
+                        stab.invalidate_blocking_zooming();
+                    }
+                }
                 if is_thumbnail {
                     // The thumbnail is the clip: the stabilized image, of the timeline's shape, goes in it with bars
                     let r = GyroflowPluginBase::clip_rect_in((out_size.0, out_size.1), frame_size, HostScaling::Fit, frame_size);

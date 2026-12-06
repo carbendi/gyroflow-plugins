@@ -73,6 +73,9 @@ pub struct StabilizationParams {
     pub frame_readout_direction: ReadoutDirection,
     pub adaptive_zoom_window: f64,
     pub adaptive_zoom_center_offset: (f64, f64),
+    /// The part of the video frame the host has pixels of, as fractions of it (x0, y0, x1, y1), `None` for all of it.
+    /// The zoom keeps the output inside it: a plugin host that crops the clip to fill its frame hands only that part
+    pub source_window: Option<[f64; 4]>,
     pub adaptive_zoom_method: i32,
     pub additional_rotation: (f64, f64, f64),
     pub additional_translation: (f64, f64, f64),
@@ -162,6 +165,7 @@ impl Default for StabilizationParams {
             frame_readout_direction: ReadoutDirection::TopToBottom,
             adaptive_zoom_window: 4.0,
             adaptive_zoom_center_offset: (0.0, 0.0),
+            source_window: None,
             adaptive_zoom_method: 1,
 
             additional_rotation: (0.0, 0.0, 0.0),
