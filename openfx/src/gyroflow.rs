@@ -121,6 +121,8 @@ struct InstanceData {
     resolve_scaling_pending: Arc<AtomicBool>,
     /// The timeline size Resolve's scaling was last asked for at: it's asked again when the timeline changes
     resolve_scaling_asked_for: (usize, usize),
+    /// The source buffer's bounds and region of definition last logged, to log each new pair once
+    last_logged_source: Option<[i32; 8]>,
 
     current_file_info_pending: Arc<AtomicBool>,
     current_file_info: Arc<Mutex<Option<CurrentFileInfo>>>,
@@ -325,7 +327,16 @@ impl Execute for GyroflowPlugin {
                     instance_data.source_clip.get_image(time)?
                 };
 
-                let source_rect: RectI = source_image.get_region_of_definition()?;
+                let source_rod: RectI = source_image.get_region_of_definition()?;
+                // The pixels the host handed: the region of interest asked for in `GetRegionsOfInterest`, which reaches
+                // past the timeline for a clip cropped to fill it, if the host gives it
+                let source_rect: RectI = source_image.get_bounds().unwrap_or(source_rod);
+                let key = [source_rect.x1, source_rect.y1, source_rect.x2, source_rect.y2, source_rod.x1, source_rod.y1, source_rod.x2, source_rod.y2];
+                let bounds_differ = key[..4] != key[4..];
+                if instance_data.last_logged_source != Some(key) {
+                    log::info!("Source bounds: {source_rect:?}, region of definition: {source_rod:?}");
+                    instance_data.last_logged_source = Some(key);
+                }
 
                 let src_stride = source_image.get_row_bytes()? as usize;
                 let out_stride = output_image.get_row_bytes()? as usize;
@@ -352,7 +363,14 @@ impl Execute for GyroflowPlugin {
                 let full_src_size = ((src_size.0 as f64 / src_scale.0.max(0.01)).round() as usize, (src_size.1 as f64 / src_scale.1.max(0.01)).round() as usize);
                 let (scaling, native_size) = instance_data.scaling(full_src_size);
                 let native_size = native_size.map(|x| ((x.0 as f64 * src_scale.0).round() as usize, (x.1 as f64 * src_scale.1).round() as usize));
-                let mut geometry = GyroflowPluginBase::render_geometry_scaled(video_size, input_rotation, (src_size.0, src_size.1), (out_size.0, out_size.1), instance_data.is_fusion_page || is_thumbnail, keep_clip_frame, true, scaling, native_size);
+                // Where the clip is, worked out in the timeline frame (the region of definition), then in the buffer
+                let rod_size = ((source_rod.x2 - source_rod.x1).max(1) as usize, (source_rod.y2 - source_rod.y1).max(1) as usize);
+                let mut geometry = GyroflowPluginBase::render_geometry_scaled(video_size, input_rotation, rod_size, (out_size.0, out_size.1), instance_data.is_fusion_page || is_thumbnail, keep_clip_frame, true, scaling, native_size);
+                if bounds_differ {
+                    let (x, y) = (geometry.src_rect.0 as isize, geometry.src_rect.1 as isize);
+                    geometry.src_rect.0 = (x + (source_rod.x1 - source_rect.x1) as isize) as usize;
+                    geometry.src_rect.1 = (y + (source_rod.y1 - source_rect.y1) as isize) as usize;
+                }
                 if is_thumbnail {
                     // The thumbnail is the clip: the stabilized image, of the timeline's shape, goes in it with bars
                     let r = GyroflowPluginBase::clip_rect_in((out_size.0, out_size.1), frame_size, HostScaling::Fit, frame_size);
@@ -522,6 +540,7 @@ impl Execute for GyroflowPlugin {
                     resolve_scaling:          Arc::new(Mutex::new(None)),
                     resolve_scaling_pending:  Arc::new(AtomicBool::new(false)),
                     resolve_scaling_asked_for: (0, 0),
+                    last_logged_source:       None,
                     params: ParamHandler {
                         instance_id:              param_set.parameter("InstanceId")?,
                         project_data:             param_set.parameter("ProjectData")?,
@@ -641,6 +660,32 @@ impl Execute for GyroflowPlugin {
                     log::error!("Unknown param name: {:?}", in_args.get_name()?);
                 }
 
+                OK
+            }
+
+            GetRegionsOfInterest(ref mut effect, ref in_args, ref mut out_args) => {
+                let mut roi = in_args.get_region_of_interest()?;
+                let instance_data = effect.get_instance_data::<InstanceData>()?;
+                // A clip cropped to fill the timeline: ask for all of it, past the timeline's edges, for the stabilization
+                // to move the frame into (`Render` takes what the host gives)
+                if let Some(timeline) = instance_data.timeline_size() {
+                    let (scaling, native_size) = instance_data.scaling(timeline);
+                    if matches!(scaling, HostScaling::Fill | HostScaling::CenterCrop) {
+                        let rod = instance_data.source_clip.get_region_of_definition(0.0)?;
+                        if let Some(stab) = instance_data.plugin.managers.iter().next().map(|x| x.1.clone()) {
+                            let video_size = stab.params.read().size;
+                            let input_rotation = instance_data.params.get_f64(Params::InputRotation).unwrap_or_default();
+                            let clip = GyroflowPluginBase::rotated_size(video_size, input_rotation);
+                            let native = native_size.map(|x| GyroflowPluginBase::rotated_size(x, input_rotation)).unwrap_or(clip);
+                            let r = GyroflowPluginBase::clip_rect_in(timeline, clip, scaling, native);
+                            roi.x1 = roi.x1.min(rod.x1 + r.0 as f64);
+                            roi.y1 = roi.y1.min(rod.y1 + r.1 as f64);
+                            roi.x2 = roi.x2.max(rod.x1 + (r.0 + r.2) as f64);
+                            roi.y2 = roi.y2.max(rod.y1 + (r.1 + r.3) as f64);
+                        }
+                    }
+                }
+                out_args.set_raw(image_clip_prop_roi!(clip_source!()), &roi)?;
                 OK
             }
 
