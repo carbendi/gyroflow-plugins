@@ -115,6 +115,8 @@ struct InstanceData {
 
     /// How Resolve fits the clip into the timeline on the Edit and Color pages: "Auto" (0) asks Resolve, see `scaling()`
     timeline_scaling: ParamHandle<Int>,
+    /// How far the zoom keeps the output inside the part of a cropped clip Resolve hands: 0 the whole clip, 100 that part
+    crop_zoom: ParamHandle<Double>,
     /// The clip's file, to find it on the timeline
     src_file_path: Option<String>,
     resolve_scaling: Arc<Mutex<Option<ResolveScaling>>>,
@@ -247,6 +249,7 @@ impl Execute for GyroflowPlugin {
                 }
                 // Only the Edit and Color pages fit the clip into the timeline
                 let _ = instance_data.timeline_scaling.set_enabled(instance_data.plugin.fixed_output_size);
+                let _ = instance_data.crop_zoom.set_enabled(instance_data.plugin.fixed_output_size);
                 /*if !instance_data.is_fusion_page {
                     let _ = instance_data.params.fusion_start_frame.set_enabled(false);
                 }*/
@@ -383,6 +386,10 @@ impl Execute for GyroflowPlugin {
                         // Bottom up in the buffer, top down in the frame
                         let y1 = 1.0 - ((0.0 - y) / h).clamp(0.0, 1.0);
                         let y0 = 1.0 - ((bh - y) / h).clamp(0.0, 1.0);
+                        // From the whole clip at 0 to the part handed at 100 (the slider moves in steps of a percent)
+                        let amount = (instance_data.crop_zoom.get_value().unwrap_or(100.0) / 100.0).clamp(0.0, 1.0);
+                        let amount = (amount * 100.0).round() / 100.0;
+                        let (x0, y0, x1, y1) = (x0 * amount, y0 * amount, 1.0 - (1.0 - x1) * amount, 1.0 - (1.0 - y1) * amount);
                         let w = if GyroflowPluginBase::is_quarter_turn(geometry.input_rotation) { [y0, x0, y1, x1] } else { [x0, y0, x1, y1] };
                         (w[0] > 0.001 || w[1] > 0.001 || w[2] < 0.999 || w[3] < 0.999).then_some(w)
                     } else {
@@ -565,6 +572,7 @@ impl Execute for GyroflowPlugin {
                     is_fusion_page: false,
                     file_path: None,
                     timeline_scaling:         param_set.parameter("TimelineScaling")?,
+                    crop_zoom:                param_set.parameter("CropZoom")?,
                     src_file_path:            None,
                     resolve_scaling:          Arc::new(Mutex::new(None)),
                     resolve_scaling_pending:  Arc::new(AtomicBool::new(false)),
@@ -664,6 +672,10 @@ impl Execute for GyroflowPlugin {
                 let instance_data: &mut InstanceData = effect.get_instance_data()?;
                 if in_args.get_name()? == "LoadCurrent" {
                     CurrentFileInfo::query(instance_data.current_file_info.clone(), instance_data.current_file_info_pending.clone());
+                }
+                if in_args.get_name()? == "CropZoom" {
+                    // The next render sets the zoom's source window from it
+                    return OK;
                 }
                 if in_args.get_name()? == "TimelineScaling" {
                     // Ask Resolve again when set back to "Auto": its setting may have changed meanwhile
@@ -846,6 +858,12 @@ impl Execute for GyroflowPlugin {
                     options: vec!["Auto", "Scale entire image to fit", "Scale full frame with crop", "Center crop with no resizing", "Stretch frame to all corners"],
                     default: "Auto"
                 }, None)?;
+                define_param(&mut param_set, ParameterType::Slider {
+                    id: "CropZoom",
+                    label: "Zoom to avoid black (crop)",
+                    hint: "With the clip cropped to fill the timeline (\"Scale full frame with crop\" or \"Center crop\"), Resolve hands only the part the timeline shows, and the stabilization can move the frame past it into black. 100 zooms enough to stay inside that part, 0 zooms as in the Gyroflow app (black on fast moves). It follows the project's zoom setting, dynamic or static.",
+                    min: 0.0, max: 100.0, default: 100.0
+                }, None)?;
 
                 param_set
                     .param_define_page("Main")?
@@ -853,7 +871,7 @@ impl Execute for GyroflowPlugin {
                         "ProjectGroup",
                         "AdjustGroup",
                         "KeyframesGroup",
-                        "ToggleOverview", "DontDrawOutside", "TimelineScaling", "IncludeProjectData"
+                        "ToggleOverview", "DontDrawOutside", "TimelineScaling", "CropZoom", "IncludeProjectData"
                     ])?;
 
                 OK
